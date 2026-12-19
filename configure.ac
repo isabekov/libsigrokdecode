@@ -153,6 +153,12 @@ AC_ARG_ENABLE([irmp],
 AM_CONDITIONAL([WITH_IRMP], [test "x$enable_irmp_so" = "xyes"])
 test -n "$enable_irmp_so" || enable_irmp_so=no
 
+# Enable the HD44780 decoder core by default. Accept user overrides.
+AC_ARG_ENABLE([hd44780],
+	[AS_HELP_STRING([--enable-hd44780], [enable HD44780 shared object [default=yes]])],
+	[enable_hd44780_so=$enableval], [enable_hd44780_so=yes])
+AM_CONDITIONAL([WITH_HD44780], [test "x$enable_hd44780_so" = "xyes"])
+
 ##############################
 ##  Finalize configuration  ##
 ##############################
@@ -199,4 +205,5 @@ Detected libraries (optional):
 $srd_pkglibs_opt_summary
 Optional features:
   - IRMP support library .......... $enable_irmp_so
+ - HD44780 decoder library ........ $enable_hd44780_so
 _EOF

@@ -69,6 +69,16 @@ libirmp_la_LIBADD = $(LIBIRMP_LIBS)
 libirmp_la_LDFLAGS = -no-undefined -version-info 0:0:0
 endif
 
+if WITH_HD44780
+lib_LTLIBRARIES += libhd44780.la
+libhd44780_la_SOURCES = \
+	hd44780/hd44780.c \
+	hd44780/hd44780.h
+libhd44780_la_CFLAGS = -fvisibility=hidden
+libhd44780_la_LIBADD = -lm
+libhd44780_la_LDFLAGS = -no-undefined -version-info 0:0:0
+endif
+
 pkgconfigdir = $(libdir)/pkgconfig
 pkgconfig_DATA = libsigrokdecode.pc
 
