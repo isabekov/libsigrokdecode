@@ -18,6 +18,7 @@
 ##
 
 import sigrokdecode as srd
+from .lists import *
 
 class SamplerateError(Exception):
     pass
@@ -47,10 +48,14 @@ class Decoder(srd.Decoder):
         ('togglebit', 'Togglebit'),
         ('address', 'Address'),
         ('command', 'Command'),
+        ('code', 'Code'),
+        ('warning', 'Warning'),
     )
     annotation_rows = (
         ('bits', 'Bits', (0,)),
         ('fields', 'Fields', (1, 2, 3, 4, 5, 6)),
+        ('codes', 'Codes', (7,)),
+        ('warnings', 'Warnings', (8,)),
     )
 
     def __init__(self):
@@ -61,6 +66,7 @@ class Decoder(srd.Decoder):
         self.edges, self.deltas, self.bits = [], [], []
         self.state = 'IDLE'
         self.mode = 0
+        self.synced = False
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -80,63 +86,116 @@ class Decoder(srd.Decoder):
     def putx(self, ss, es, data):
         self.put(ss, es, self.out_ann, data)
 
+    def putwarn(self, bit1, bit2, texts):
+        self.putbits(bit1, bit2, [8, texts])
+
+    def value(self, first, last):
+        # Value of a range of bits (last is exclusive), MSB first.
+        value = 0
+        for bit in self.bits[first:last]:
+            value = (value << 1) | bit[3]
+        return value
+
     def handle_bit(self):
         if len(self.bits) != 6:
             return
-        if self.bits[0][2] == 8 and self.bits[0][3] == 1:
-            self.putb(self.bits[0], [1, ['Synchronisation', 'Sync']])
-        else:
+        # The sync and start bits have to be 1.
+        if self.bits[0][3] != 1 or self.bits[1][3] != 1:
+            self.putwarn(self.bits[0], self.bits[1],
+                ['Invalid start bit, check the polarity', 'Invalid start', 'Err'])
+            self.synced = False
             return
-        if self.bits[1][3] == 1:
-            self.putb(self.bits[1], [2, ['Startbit', 'Start']])
-        else:
-            return
-        self.mode = sum([self.bits[2 + i][3] << (2 - i) for i in range(3)])
-        self.putbits(self.bits[2], self.bits[4], [3, ['Field: %d' % self.mode]])
-        self.putb(self.bits[5], [4, ['Toggle: %d' % self.bits[5][3]]])
+        self.putb(self.bits[0], [1, ['Synchronisation', 'Sync']])
+        self.putb(self.bits[1], [2, ['Startbit', 'Start']])
+        self.mode = self.value(2, 5)
+        self.putbits(self.bits[2], self.bits[4], [3, ['Mode: %d' % self.mode,
+            'M: %d' % self.mode, 'M']])
+        self.putb(self.bits[5], [4, ['Toggle: %d' % self.bits[5][3],
+            'T: %d' % self.bits[5][3], 'T']])
+
+    def putfield(self, first, last, ann, name):
+        # Show a range of bits in hexadecimal, and return its value.
+        value = self.value(first, last)
+        text = '0x%0*X' % ((last - first + 3) // 4, value)
+        self.putbits(self.bits[first], self.bits[last - 1],
+            [ann, ['%s: %s' % (name, text), text]])
+        return value
+
+    def putcode(self, code, names=None):
+        # Show the code of the whole message, and what it means (if known).
+        texts = [code]
+        if names:
+            texts = ['%s (%s)' % (names[0], code), names[0], names[1], code]
+        self.putbits(self.bits[0], self.bits[-1], [7, texts])
 
     def handle_package(self):
-        # Sync and start bits have to be 1.
-        if self.bits[0][3] == 0 or self.bits[1][3] == 0:
+        num_bits = len(self.bits)
+
+        if self.mode == 0 and num_bits == 22: # Mode 0 standard
+            address = self.putfield(6, 14, 5, 'Address')
+            cmd = self.putfield(14, 22, 6, 'Command')
+            names = None
+            if address in system:
+                sys, sys_short = system[address]
+                name, short = command[address].get(cmd,
+                    ['Unknown command', 'Unknown'])
+                names = ['%s: %s' % (sys, name), '%s %s' % (sys_short, short)]
+            self.putcode('0x%04X' % ((address << 8) | cmd), names)
+
+        elif self.mode == 6 and num_bits > 14 and self.bits[6][3] == 0:
+            # Mode 6A, short customer code.
+            self.putfield(6, 14, 5, 'Address')
+            self.putfield(14, num_bits, 6, 'Data')
+            self.putcode('0x%0*X' % ((num_bits - 6 + 3) // 4,
+                self.value(6, num_bits)))
+
+        elif self.mode == 6 and num_bits > 22 and self.bits[6][3] == 1:
+            # Mode 6A, long customer code.
+            address = self.putfield(6, 22, 5, 'Address')
+            data = self.putfield(22, num_bits, 6, 'Data')
+            code, names = self.value(6, num_bits), None
+            if address == MCE_CUSTOMER and num_bits == 38:
+                # The first data bit is another toggle bit.
+                code &= ~0x8000
+                if (data >> 8) & 0x7f == MCE_DEVICE and \
+                        data & 0xff in mce_command:
+                    name, short = mce_command[data & 0xff]
+                    names = ['MCE: %s' % name, 'MCE %s' % short]
+            self.putcode('0x%0*X' % ((num_bits - 6 + 3) // 4, code), names)
+
+        elif num_bits > 6 and self.mode not in (0, 6):
+            # Other modes aren't documented, only show the data.
+            self.putfield(6, num_bits, 6, 'Data')
+            self.putcode('0x%0*X' % ((num_bits - 6 + 3) // 4,
+                self.value(6, num_bits)))
+
+        else:
+            self.putwarn(self.bits[0], self.bits[-1],
+                ['Unexpected message length: %d bits' % num_bits,
+                 'Unexpected length', 'Err'])
+
+    def check_leader(self):
+        # Warn (once per burst) if a pulse after a long gap isn't a leader, to
+        # tell other protocols from a missing signal.
+        if self.synced or self.deltas[-2:] == [6, 2]:
             return
-        if len(self.bits) <= 6:
-            return
-
-        if self.mode == 0 and len(self.bits) == 22: # Mode 0 standard
-            value = sum([self.bits[6 + i][3] << (7 - i) for i in range(8)])
-            self.putbits(self.bits[6], self.bits[13], [5, ['Address: %0.2X' % value]])
-
-            value = sum([self.bits[14 + i][3] << (7 - i) for i in range(8)])
-            self.putbits(self.bits[14], self.bits[21], [6, ['Data: %0.2X' % value]])
-
-            self.bits = []
-
-        if self.mode == 6 and len(self.bits) >= 15: # Mode 6
-            if self.bits[6][3] == 0: # Short addr, Mode 6A
-                value = sum([self.bits[6 + i][3] << (7 - i) for i in range(8)])
-                self.putbits(self.bits[6], self.bits[13], [5, ['Address: %0.2X' % value]])
-
-                num_data_bits = len(self.bits) - 14
-                value = sum([self.bits[14 + i][3] << (num_data_bits - 1 - i) for i in range(num_data_bits)])
-                self.putbits(self.bits[14], self.bits[-1], [6, ['Data: %X' % value]])
-
-                self.bits = []
-
-            elif len(self.bits) >= 23: # Long addr, Mode 6B
-                value = sum([self.bits[6 + i][3] << (15 - i) for i in range(16)])
-                self.putbits(self.bits[6], self.bits[21], [5, ['Address: %0.2X' % value]])
-
-                num_data_bits = len(self.bits) - 22
-                value = sum([self.bits[22 + i][3] << (num_data_bits - 1 - i) for i in range(num_data_bits)])
-                self.putbits(self.bits[22], self.bits[-1], [6, ['Data: %X' % value]])
-
-                self.bits = []
+        if len(self.edges) > 3:
+            gap = self.deltas[-3]
+        else:
+            gap = self.edges[-3] / self.halfbit
+        if gap >= 20:
+            us = [(self.edges[i] - self.edges[i - 1]) * 1000000 /
+                self.samplerate for i in (-2, -1)]
+            self.putx(self.edges[-3], self.edges[-1], [8,
+                ['Not RC-6: starts with %d/%d us instead of 2667/889 us' %
+                    tuple(us), 'Not RC-6', 'Err']])
 
     def decode(self):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
         value = 0
         num_edges = -1
+        num_bits = 0 # Number of bits handled so far.
         self.invert = False
 
         while True:
@@ -145,9 +204,9 @@ class Decoder(srd.Decoder):
                 conditions.append({'skip': self.halfbit * 6})
             (self.ir,) = self.wait(conditions)
 
-            if len(conditions) == 2:
-                if self.matched[1]:
-                    self.state = 'IDLE'
+            timeout = len(conditions) == 2 and self.matched[1]
+            if timeout:
+                self.state = 'IDLE'
 
             self.edges.append(self.samplenum)
             if len(self.edges) < 2:
@@ -160,9 +219,13 @@ class Decoder(srd.Decoder):
             if len(self.deltas) < 2:
                 continue
 
+            self.check_leader()
+
             if self.deltas[-2:] == [6, 2]:
                 self.state = 'SYNC'
+                self.synced = True
                 num_edges = 0
+                num_bits = 0
                 self.bits = []
 
                 if self.options['polarity'] == 'auto':
@@ -174,7 +237,7 @@ class Decoder(srd.Decoder):
                 self.invert = self.ir == 0
                 self.putb(self.bits[-1], [0, ['%d' % value]]) # Add bit.
 
-            if (num_edges % 2) == 0: # Only count every second edge.
+            if self.synced and (num_edges % 2) == 0: # Only count every second edge.
                 if self.deltas[-2] in [1, 2, 3] and self.deltas[-1] in [1, 2, 3, 6]:
                     self.state = 'DATA'
                     if self.deltas[-2] != self.deltas[-1]:
@@ -192,10 +255,13 @@ class Decoder(srd.Decoder):
 
                     self.putb(self.bits[-1], [0, ['%d' % value]]) # Add bit.
 
-            if len(self.bits) > 0:
-                self.handle_bit()
-                if self.state == 'IDLE':
+            if self.synced:
+                if len(self.bits) != num_bits:
+                    self.handle_bit()
+                num_bits = len(self.bits)
+                if self.synced and timeout:
                     self.handle_package()
+                    self.synced = False
 
             if self.options['polarity'] == 'auto':
                 value = self.ir if self.invert else 1 - self.ir
